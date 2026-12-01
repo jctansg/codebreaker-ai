@@ -17,6 +17,8 @@
  */
 
 import { t, applyStaticI18n } from './i18n.js';
+/* Language of the <html> tag (first two letters) → human name used in the AI
+   system prompt so the model writes its "thought" note in the UI language. */
 const AI_LANG_NAME={en:'English',zh:'Chinese',hi:'Hindi',es:'Spanish',fr:'French',id:'Indonesian',pt:'Portuguese',ru:'Russian',ar:'Arabic',ja:'Japanese',ko:'Korean',vn:'Vietnamese'}[(document.documentElement.lang||'en').slice(0,2).toLowerCase()]||'English';
 const AI_LANG_NOTE='\nWrite the "thought" field in '+AI_LANG_NAME+'.';
 
@@ -39,19 +41,44 @@ const KEYS=COLOURS.map(function(c){ return c.key; });
 const CODE_LEN=4;
 const MAX_GUESSES=10;
 
+/**
+ * Look up a colour record by its single-letter key.
+ * @param {string} key - colour key (e.g. 'E')
+ * @returns {object|null} the COLOURS record, or null when the key is unknown
+ */
 function colourOf(key){
   for(let i=0;i<COLOURS.length;i++) if(COLOURS[i].key===key) return COLOURS[i];
   return null;
 }
+/**
+ * Localized display name of a colour key.
+ * @param {string} key - colour key
+ * @returns {string} translated name, or '?' for an unknown key
+ */
 function colourName(key){ const c=colourOf(key); return c?t('colour.'+key):'?'; }
+/**
+ * Whether key is one of the six valid colour letters.
+ * @param {string} key
+ * @returns {boolean}
+ */
 function isColour(key){ return KEYS.indexOf(String(key))>=0; }
 
+/**
+ * Rule check for a code: an array of exactly CODE_LEN valid colour keys.
+ * @param {*} code - candidate code (anything else fails)
+ * @returns {boolean}
+ */
 function isValidCode(code){
   if(!Array.isArray(code) || code.length!==CODE_LEN) return false;
   for(let i=0;i<code.length;i++) if(!isColour(code[i])) return false;
   return true;
 }
 
+/**
+ * Generate a random secret code of CODE_LEN colours (duplicates allowed).
+ * @param {function} [rand] - RNG returning [0,1); defaults to Math.random
+ * @returns {Array<string>} array of colour keys
+ */
 function makeCode(rand){
   const r=rand||Math.random;
   const out=[];
@@ -61,7 +88,14 @@ function makeCode(rand){
   return out;
 }
 
-/* Classic two-pass scoring: exact hits first, then colour matches on what is left. */
+/**
+ * Score a guess against the secret using classic two-pass Mastermind scoring:
+ * black pegs for colour+slot matches first, then white pegs for colour
+ * matches among the leftovers.
+ * @param {Array<string>} secret - the hidden code
+ * @param {Array<string>} guess - the player's guess
+ * @returns {object|null} {exact, near} peg counts, or null if either code is invalid
+ */
 function score(secret,guess){
   if(!isValidCode(secret) || !isValidCode(guess)) return null;
   let exact=0;
@@ -79,10 +113,21 @@ function score(secret,guess){
   return {exact:exact,near:near};
 }
 
+/**
+ * Human-readable list of colour names for a code, e.g. "Ember, Tide, …".
+ * @param {Array<string>} code
+ * @returns {string}
+ */
 function codeText(code){
   return (code||[]).map(function(k){ return colourName(k); }).join(', ');
 }
 
+/**
+ * Localized "n blacks · n whites" summary of a score.
+ * @param {number} exact - black peg count
+ * @param {number} near - white peg count
+ * @returns {string}
+ */
 function feedbackText(exact,near){
   const b=t(exact===1?'fb.black1':'fb.blackN',{n:exact});
   const w=t(near===1?'fb.white1':'fb.whiteN',{n:near});
@@ -93,28 +138,62 @@ function feedbackText(exact,near){
 /* ------------------------------------------------------------------ *
  * Config (same conventions as the other aikit tools)
  * ------------------------------------------------------------------ */
+/** Query a single element (defaults to the whole document). */
 const $=(s,r)=>(r||document).querySelector(s);
+/** Query all matching elements and return them as an Array. */
 const $$=(s,r)=>Array.from((r||document).querySelectorAll(s));
+/**
+ * HTML-escape a value for safe interpolation into markup.
+ * @param {*} s - value to escape (null/undefined become empty string)
+ * @returns {string} escaped HTML-safe string
+ */
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/**
+ * Promise that resolves after ms milliseconds (for UI timing delays).
+ * @param {number} ms - delay in milliseconds
+ * @returns {Promise<void>}
+ */
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 const LS_KEY='codebreaker-ai';
 const DEFAULT_CFG={baseUrl:'',apiKey:'',model:'',temperature:0.6};
 const S={cfg:Object.assign({},DEFAULT_CFG)};
 
+/**
+ * Persist the AI endpoint settings (baseUrl/apiKey/model/temperature) to
+ * localStorage under LS_KEY. Silently ignores storage errors.
+ * Side effect: writes LS_KEY.
+ */
 function saveCfg(){ try{ localStorage.setItem(LS_KEY,JSON.stringify({cfg:S.cfg})); }catch(e){} }
+/**
+ * Load persisted settings into S.cfg, merged over DEFAULT_CFG.
+ * Tolerates a missing key, corrupt JSON, or unavailable localStorage —
+ * in those cases S.cfg keeps its defaults.
+ */
 function loadCfg(){
   let d=null;
   try{ d=JSON.parse(localStorage.getItem(LS_KEY)||'null'); }catch(e){ d=null; }
   if(d && d.cfg) S.cfg=Object.assign({},DEFAULT_CFG,d.cfg);
 }
-/* apiKey is only mandatory for api.openai.com; self-hosted gateways may be open. */
+/**
+ * Whether the configured endpoint can serve model calls: baseUrl and model
+ * must be set, and an API key is required unless the endpoint is not
+ * api.openai.com (self-hosted gateways may be open).
+ * @returns {boolean}
+ */
 function modelReady(){
   const c=S.cfg;
   if(!String(c.baseUrl||'').trim() || !String(c.model||'').trim()) return false;
   if(c.apiKey && c.apiKey.trim()) return true;
   return !/api\.openai\.com/i.test(c.baseUrl);
 }
+/**
+ * Normalize a user-entered base URL into a full chat-completions endpoint:
+ * keeps an explicit …/chat/completions URL, appends /chat/completions to a
+ * versioned base (…/v1), and prefixes /v1/ otherwise.
+ * @param {string} raw - user-entered base URL or endpoint
+ * @returns {string} resolved endpoint URL, or '' when input is empty
+ */
 function resolveEndpoint(raw){
   let u=String(raw||'').trim().replace(/\s+/g,'');
   if(!u) return '';
@@ -123,7 +202,17 @@ function resolveEndpoint(raw){
   if(/\/v\d+[a-z0-9]*$/i.test(u)) return u+'/chat/completions';
   return u+'/v1/chat/completions';
 }
+/**
+ * Derive the OpenAI-compatible /models listing URL from the configured base URL.
+ * @returns {string}
+ */
 function modelsEndpoint(){ return resolveEndpoint(S.cfg.baseUrl).replace(/\/chat\/completions$/i,'')+'/models'; }
+/**
+ * Build request headers for a chat call: JSON content type plus a Bearer
+ * Authorization header when cfg.apiKey is set.
+ * @param {object} cfg - settings object ({apiKey})
+ * @returns {object} headers map
+ */
 function authHeaders(cfg){
   const h={'Content-Type':'application/json'};
   if(cfg.apiKey && cfg.apiKey.trim()) h.Authorization='Bearer '+cfg.apiKey.trim();
@@ -131,6 +220,13 @@ function authHeaders(cfg){
 }
 /* fetch rejects with TypeError on network failure and AbortError on timeout —
    map both to friendly messages before the generic fallback. */
+/**
+ * Map a thrown fetch error to a friendly localized message: AbortError →
+ * timeout, TypeError → unreachable, errors carrying a status keep their
+ * message, anything else falls back to err.message or a generic string.
+ * @param {*} err - error thrown by fetch() or chat()
+ * @returns {string}
+ */
 function describeFetchError(err){
   if(err && err.name==='AbortError') return t('err.timeout');
   if(err && err.status) return err.message;
@@ -138,6 +234,16 @@ function describeFetchError(err){
   return (err && err.message) || t('err.generic');
 }
 
+/**
+ * POST one chat-completions request to the configured endpoint.
+ * Aborts after 25 s and unwraps array-shaped content parts (some providers
+ * return content as [{type:'text',text:…}] rather than a plain string).
+ * @param {Array<object>} messages - OpenAI-style [{role, content}] messages
+ * @param {object} [opts] - {temperature, maxTokens} overrides
+ * @returns {Promise<string>} the assistant's text content, trimmed
+ * @throws {Error} localized message on missing endpoint, network failure,
+ *   HTTP error (err.status set), non-JSON response, or empty reply
+ */
 async function chat(messages,opts){
   opts=opts||{};
   const url=resolveEndpoint(S.cfg.baseUrl);
@@ -199,12 +305,23 @@ const G={
 /* ------------------------------------------------------------------ *
  * Rendering
  * ------------------------------------------------------------------ */
+/**
+ * Render one peg span for a colour key, or an empty placeholder peg.
+ * @param {string|null} key - colour key, or null/undefined for an empty peg
+ * @param {string} [extra] - extra CSS class(es) appended to the peg
+ * @returns {string} HTML markup
+ */
 function pegHTML(key,size,extra){
   const c=key?colourOf(key):null;
   if(!c) return '<span class="peg empty'+(extra||'')+'"></span>';
   return '<span class="peg'+(extra?' '+extra:'')+'" style="--pg:'+c.hex+'" title="'+colourName(key)+'"></span>';
 }
 
+/**
+ * Rebuild the colour swatch palette; swatches are disabled while the game
+ * is not in 'guess' phase.
+ * Side effect: replaces #palette innerHTML.
+ */
 function renderPalette(){
   const locked=G.phase!=='guess';
   $('#palette').innerHTML=COLOURS.map(function(c,idx){
@@ -214,6 +331,10 @@ function renderPalette(){
   }).join('');
 }
 
+/**
+ * Rebuild the four guess-slot buttons from G.current.
+ * Side effect: replaces #slots innerHTML.
+ */
 function renderSlots(){
   const locked=G.phase!=='guess';
   $('#slots').innerHTML=G.current.map(function(k,i){
@@ -223,7 +344,13 @@ function renderSlots(){
   }).join('');
 }
 
-/* Peg order is black…black white…white empty — mirrors the classic board layout. */
+/**
+ * Render the black/white peg strip for a score: black pegs first, then white,
+ * padded with empty slots up to CODE_LEN (classic board layout).
+ * @param {number} exact - black peg count
+ * @param {number} near - white peg count
+ * @returns {string} HTML markup
+ */
 function feedbackHTML(exact,near){
   let out='';
   for(let i=0;i<CODE_LEN;i++){
@@ -234,8 +361,12 @@ function feedbackHTML(exact,near){
   return out;
 }
 
-/* All MAX_GUESSES rows are rendered up front so the board height never jumps;
-   unused rows are just placeholders. */
+/**
+ * Rebuild the guess history board and its "n of 10 used" meta line.
+ * All MAX_GUESSES rows are rendered up front (unused rows are placeholders)
+ * so the board height never jumps.
+ * Side effect: replaces #board innerHTML and #boardMeta text.
+ */
 function renderBoard(){
   const rows=[];
   for(let r=0;r<MAX_GUESSES;r++){
@@ -267,6 +398,11 @@ function renderBoard(){
   $('#boardMeta').textContent=t('board.meta',{used:G.guesses.length,max:MAX_GUESSES});
 }
 
+/**
+ * Render the hidden secret row: revealed pegs plus the code text once the
+ * game is over, otherwise "?" placeholders and the hidden note.
+ * Side effect: replaces #secretRow innerHTML and #secretNote text.
+ */
 function renderSecret(){
   const over=G.phase==='over';
   const pegs=$('#secretRow');
@@ -279,6 +415,11 @@ function renderSecret(){
   }
 }
 
+/**
+ * Update the turn chip/dot, AI thought box, Crack button state and guess hint
+ * for the current phase (busy | guess | over).
+ * Side effect: mutates several DOM nodes; no re-render of other regions.
+ */
 function renderStatus(){
   const dot=$('#turnDot'), chip=$('#turnChip'), sub=$('#turnSub');
   const used=G.guesses.length;
@@ -308,6 +449,7 @@ function renderStatus(){
     : (ready ? t('hint.ready') : t('hint.picking',{filled:filled}));
 }
 
+/** Re-render every board region (palette, slots, board, secret, status) from G. */
 function render(){
   renderPalette();
   renderSlots();
@@ -319,12 +461,21 @@ function render(){
 /* ------------------------------------------------------------------ *
  * Guessing
  * ------------------------------------------------------------------ */
-/* Picks always fill the leftmost empty slot — guesses read left to right. */
+/**
+ * Index of the leftmost empty guess slot — picks always fill left to right.
+ * @returns {number} slot index 0–3, or -1 when all four slots are filled
+ */
 function slotIndex(){
   for(let i=0;i<CODE_LEN;i++) if(!G.current[i]) return i;
   return -1;
 }
 
+/**
+ * Place a colour key into the next empty guess slot.
+ * Guards: toasts and returns outside 'guess' phase, for unknown keys, or
+ * when the guess row is already full.
+ * @param {string} key - colour key
+ */
 function pickColour(key){
   if(G.phase!=='guess'){ toast(G.phase==='busy'?t('toast.busy'):t('toast.over')); return; }
   if(!isColour(key)) return;
@@ -335,6 +486,11 @@ function pickColour(key){
   renderStatus();
 }
 
+/**
+ * Clear one guess slot by index. No-op outside 'guess' phase or on an
+ * already-empty slot.
+ * @param {number} i - slot index 0–3
+ */
 function clearSlot(i){
   if(G.phase!=='guess') return;
   if(!G.current[i]) return;
@@ -343,6 +499,10 @@ function clearSlot(i){
   renderStatus();
 }
 
+/**
+ * Clear the whole in-progress guess. No-op outside 'guess' phase; warns via
+ * toast when the guess is already empty.
+ */
 function clearGuess(){
   if(G.phase!=='guess') return;
   if(!G.current.some(Boolean)){ toast(t('toast.nothing')); return; }
@@ -351,6 +511,12 @@ function clearGuess(){
   renderStatus();
 }
 
+/**
+ * Commit the current guess: score it against the secret, push a history row,
+ * then either end the game (exact match = win, or guesses exhausted) or
+ * toast the black/white feedback. No-op unless four colours are chosen.
+ * Side effect: mutates G.guesses/G.current and re-renders.
+ */
 function submitGuess(){
   if(G.phase!=='guess') return;
   if(!G.current.every(Boolean)){ toast(t('toast.needFour')); return; }
@@ -371,6 +537,12 @@ function submitGuess(){
   toast(t('toast.next',{fb:feedbackText(res.exact,res.near),n:G.guesses.length+1}));
 }
 
+/**
+ * Finish the game: set phase 'over', reveal the secret, fill the end dialog
+ * with the result and move focus to its close button.
+ * @param {boolean} won - whether the player cracked the code
+ * Side effect: mutates G and shows #endDialog.
+ */
 function endGame(won){
   G.phase='over';
   G.won=won;
@@ -398,6 +570,10 @@ const AI_SYSTEM=[
   'Reply with one JSON object and nothing else: {"code":"EAMT","taunt":"<10 words at most>"}'
 ].join('\n');
 
+/**
+ * Build the user prompt asking the model for a fresh secret code as JSON.
+ * @returns {string} prompt text (English by design — see header comment)
+ */
 function aiPrompt(){
   return [
     'Set a fresh secret code for the human to break.',
@@ -407,6 +583,14 @@ function aiPrompt(){
   ].join('\n');
 }
 
+/**
+ * Extract a candidate code and taunt/thought note from a raw model reply.
+ * Tolerates markdown fences, prose around the JSON object, spaced letters
+ * and plain "EAMT" answers. Does NOT validate the result — the caller must
+ * check isValidCode before accepting it.
+ * @param {string} raw - raw model response text
+ * @returns {object} {code: Array<string>, note: string} (note capped at 140 chars)
+ */
 function parseCodeReply(raw){
   const s=String(raw||'').replace(/```(?:json)?/gi,'');
   let obj=null;
@@ -432,6 +616,14 @@ function parseCodeReply(raw){
   return {code:String(code||'').split(''),note:String(note).slice(0,140)};
 }
 
+/**
+ * Ask the model for a secret code, retrying up to 3 times with each refusal
+ * fed back into the conversation so the model can correct itself.
+ * @returns {Promise<object|null>} {code, note} on success, or null when all
+ *   attempts produced invalid codes (caller falls back to the local dealer)
+ * @throws {Error} propagated chat() errors (endpoint/network failures)
+ * Side effect: appends retry messages to the local msgs array only.
+ */
 async function requestModelCode(){
   const msgs=[
     {role:'system',content:AI_SYSTEM+AI_LANG_NOTE},
@@ -455,6 +647,13 @@ async function requestModelCode(){
 /* ------------------------------------------------------------------ *
  * New game
  * ------------------------------------------------------------------ */
+/**
+ * Start a new round: reset G, hide the end dialog, then ask the model for
+ * the secret when an endpoint is configured — on failure or invalid codes
+ * the built-in local dealer sets a random code instead. Finally enters the
+ * 'guess' phase and re-renders.
+ * Side effect: mutates all of G; sets G.setBy to 'model' or 'local'.
+ */
 async function newGame(){
   G.phase='busy';
   G.secret=[];
@@ -494,11 +693,18 @@ async function newGame(){
  * Toast & settings
  * ------------------------------------------------------------------ */
 let toastTimer=null;
+/** Hide the toast immediately and cancel its pending auto-hide timer. */
 function hideToast(){
   clearTimeout(toastTimer);
   $('#toast').classList.remove('show');
 }
 
+/**
+ * Show a transient toast message, replacing any currently shown one.
+ * @param {string} msg - message text (plain text, not HTML)
+ * @param {number} [ms] - auto-hide delay in ms (default 2600)
+ * Side effect: writes #toast text and manages toastTimer.
+ */
 function toast(msg,ms){
   const el=$('#toast');
   el.textContent=msg;
@@ -507,6 +713,11 @@ function toast(msg,ms){
   toastTimer=setTimeout(function(){ el.classList.remove('show'); },ms||2600);
 }
 
+/**
+ * Refresh the status pill, AI badge line and settings/connect buttons to
+ * reflect whether an endpoint is configured (modelReady()).
+ * Side effect: updates several DOM nodes.
+ */
 function syncAiLabels(){
   const ready=modelReady();
   const name=ready ? String(S.cfg.model||'AI') : t('status.local');
@@ -521,6 +732,11 @@ function syncAiLabels(){
     : t('ai.lineLocal');
 }
 
+/**
+ * Populate the settings sheet fields from S.cfg and show it.
+ * Side effect: fills form inputs, resets the test result and model chips,
+ * shows #settingsSheet.
+ */
 function openSettings(){
   $('#cfgUrl').value=S.cfg.baseUrl||'';
   $('#cfgKey').value=S.cfg.apiKey||'';
@@ -537,8 +753,14 @@ function openSettings(){
   $('#settingsSheet').hidden=false;
   $('#cfgUrl').focus();
 }
+/** Hide the settings sheet. */
 function closeSettings(){ $('#settingsSheet').hidden=true; }
 
+/**
+ * Read the settings form into S.cfg, persist it to localStorage, refresh the
+ * status labels, close the sheet and toast the outcome.
+ * Side effect: mutates S.cfg, writes localStorage, closes #settingsSheet.
+ */
 function saveSettings(){
   S.cfg={
     baseUrl:$('#cfgUrl').value.trim()||DEFAULT_CFG.baseUrl,
@@ -552,6 +774,12 @@ function saveSettings(){
   toast(modelReady() ? t('toast.savedAI',{model:S.cfg.model}) : t('toast.savedLocal'));
 }
 
+/**
+ * Ping the configured endpoint with a trivial "ready" chat request and
+ * report the outcome in the sheet's test-result area. Temporarily swaps
+ * S.cfg for the form values and always restores it afterwards.
+ * Side effect: mutates S.cfg briefly; updates #testResult.
+ */
 async function testConnection(){
   const btn=$('#testConn'), out=$('#testResult');
   const cfg={baseUrl:$('#cfgUrl').value.trim(),apiKey:$('#cfgKey').value,model:$('#cfgModel').value.trim(),temperature:0.2};
@@ -578,6 +806,11 @@ async function testConnection(){
   }
 }
 
+/**
+ * Fetch the model list from the endpoint's /models API and render up to 60
+ * ids as clickable chips that fill the model field when clicked.
+ * Side effect: updates #modelChips; toasts on failure.
+ */
 async function fetchModels(){
   const btn=$('#fetchModels'), box=$('#modelChips');
   btn.disabled=true;
@@ -600,6 +833,11 @@ async function fetchModels(){
 /* ------------------------------------------------------------------ *
  * Wiring & boot
  * ------------------------------------------------------------------ */
+/**
+ * Bind all DOM event handlers: settings/new-game buttons, palette and slot
+ * click delegation, keyboard shortcuts (1–6 pick, Backspace, Enter, Escape),
+ * settings sheet form, and the end dialog.
+ */
 function wire(){
   $('#settingsBtn').onclick=openSettings;
   $('#connectBtn').onclick=openSettings;
@@ -651,6 +889,10 @@ function wire(){
   $$('[data-close-end]').forEach(function(b){ b.onclick=function(){ $('#endDialog').hidden=true; }; });
 }
 
+/**
+ * Backspace handler: clear the rightmost filled guess slot (scans right to
+ * left). No-op outside 'guess' phase or when the guess is empty.
+ */
 function removeLast(){
   if(G.phase!=='guess') return;
   for(let i=CODE_LEN-1;i>=0;i--){
@@ -674,6 +916,7 @@ newGame();
     const langFull = langBtn.querySelector('.lang-full');
     const langCode = langBtn.querySelector('.lang-code');
     const curFile = location.pathname.split('/').pop() || 'index.html';
+    /** Highlight the language item matching the current page file. */
     const markLang = () => {
       langItems.forEach(li => {
         const on = li.dataset.value === curFile;
@@ -681,6 +924,7 @@ newGame();
         if (on) { langFull.textContent = li.dataset.full; langCode.textContent = li.dataset.code; }
       });
     };
+    /** Close the language menu and reset aria-expanded. */
     const closeLang = () => { langMenu.hidden = true; langBtn.setAttribute('aria-expanded', 'false'); };
     markLang();
     langBtn.addEventListener('click', e => {
@@ -695,6 +939,11 @@ newGame();
   }
 
   /* ---------- Share ---------- */
+  /**
+   * Share the page via navigator.share, falling back to copying the URL to
+   * the clipboard (with a toast). Silently ignores user-cancelled shares.
+   * Side effect: writes to the clipboard when share is unavailable.
+   */
   const sharePage = async () => {
     const data = { title: document.title, url: location.href };
     try {
@@ -715,6 +964,7 @@ newGame();
   const contactForm = document.getElementById('contactForm');
   const contactStatus = document.getElementById('contactStatus');
   const cfSend = document.getElementById('cfSend');
+  /** Hide the contact dialog. */
   const closeContact = () => { if (contactSheet) contactSheet.hidden = true; };
   document.querySelectorAll('[data-contact-open]').forEach(btn => btn.addEventListener('click', () => {
     if (!contactSheet) return;
@@ -729,6 +979,7 @@ newGame();
   if (contactForm) contactForm.addEventListener('submit', async ev => {
     ev.preventDefault();
     if (cfSend.disabled) return;
+    /** Show a validation/success message in the contact sheet status area. */
     const status = (msg, ok) => {
       contactStatus.hidden = false;
       contactStatus.textContent = msg;
